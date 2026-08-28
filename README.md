@@ -49,6 +49,8 @@ Useful flags:
 | `--save transcript.txt` | append timestamped final turns to a file |
 | `--speech-model universal-streaming-multilingual --language-code de` | non-English |
 | `--wav sample.wav` | smoke-test the API/network with a 16-bit mono WAV, no mic needed |
+| `--url <aac-stream> --seconds 20` | smoke-test with live internet radio, no mic or file needed |
+| `--seconds 30` | stop the session automatically after N seconds |
 
 ## Pi-specific notes
 

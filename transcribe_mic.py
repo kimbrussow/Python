@@ -17,7 +17,13 @@ import wave
 from datetime import datetime
 from typing import Iterator, Optional
 
-import sounddevice as sd
+import requests
+
+try:
+    import sounddevice as sd
+except OSError as exc:  # PortAudio missing — only --wav/--url work
+    sd = None
+    _SOUNDDEVICE_ERROR = exc
 from assemblyai.streaming.v3 import (
     BeginEvent,
     Encoding,
@@ -39,7 +45,17 @@ transcript_file = None
 printed_partial = False
 
 
+def require_sounddevice() -> None:
+    if sd is None:
+        raise SystemExit(
+            f"sounddevice unusable ({_SOUNDDEVICE_ERROR}); "
+            "install PortAudio (sudo apt install -y portaudio19-dev) "
+            "or use --wav/--url."
+        )
+
+
 def list_devices() -> None:
+    require_sounddevice()
     print(sd.query_devices())
 
 
@@ -120,6 +136,32 @@ def wav_chunks(path: str) -> Iterator[bytes]:
             time.sleep(BLOCK_MS / 1000)
 
 
+def url_chunks(url: str) -> Iterator[bytes]:
+    """Forward an HTTP audio stream (AAC/ADTS internet radio) — mic-free smoke test."""
+    response = requests.get(url, stream=True, timeout=30)
+    response.raise_for_status()
+    try:
+        for chunk in response.iter_content(chunk_size=4096):
+            if stop_event.is_set():
+                return
+            if chunk:
+                yield chunk
+    finally:
+        response.close()
+
+
+def stop_after(chunks: Iterator[bytes], seconds: Optional[float]) -> Iterator[bytes]:
+    if not seconds:
+        yield from chunks
+        return
+    deadline = time.time() + seconds
+    for chunk in chunks:
+        yield chunk
+        if time.time() > deadline:
+            stop_event.set()
+            return
+
+
 def audio_chunks():
     while True:
         chunk = audio_queue.get()
@@ -147,7 +189,15 @@ def main() -> None:
     parser.add_argument(
         "--wav", help="stream a 16-bit mono WAV instead of the mic (connectivity smoke test)"
     )
+    parser.add_argument(
+        "--url",
+        help="stream an HTTP AAC audio URL instead of the mic (e.g. internet radio)",
+    )
+    parser.add_argument("--seconds", type=float, help="stop after this many seconds")
     args = parser.parse_args()
+
+    if args.wav and args.url:
+        raise SystemExit("Use either --wav or --url, not both.")
 
     if args.list_devices:
         list_devices()
@@ -157,14 +207,18 @@ def main() -> None:
     if not api_key:
         raise SystemExit("ASSEMBLYAI_API_KEY is not set.")
 
-    if args.wav:
+    if args.url:
+        device = None
+        sample_rate = None  # ADTS carries its own sample rate
+    elif args.wav:
         device = None
         with wave.open(args.wav, "rb") as wav:
             sample_rate = wav.getframerate()
     else:
+        require_sounddevice()
         device = resolve_device(args.device)
         sample_rate = args.sample_rate or pick_sample_rate(device)
-    blocksize = int(sample_rate * BLOCK_MS / 1000)
+    blocksize = int(sample_rate * BLOCK_MS / 1000) if sample_rate else None
 
     if args.save:
         transcript_file = open(args.save, "a", encoding="utf-8")
@@ -181,20 +235,24 @@ def main() -> None:
     signal.signal(signal.SIGINT, lambda *_: (stop_event.set(), audio_queue.put(None)))
     signal.signal(signal.SIGTERM, lambda *_: (stop_event.set(), audio_queue.put(None)))
 
-    client.connect(
-        RealTimeParameters(
-            sample_rate=sample_rate,
-            encoding=Encoding.pcm_s16le,
-            speech_model=args.speech_model,
-            language_codes=[args.language_code],
-            format_turns=True,
-            keyterms_prompt=args.keyterms or None,
-        )
+    params = dict(
+        speech_model=args.speech_model,
+        language_codes=[args.language_code],
+        format_turns=True,
+        keyterms_prompt=args.keyterms or None,
     )
+    if args.url:
+        params["encoding"] = Encoding.aac
+    else:
+        params["encoding"] = Encoding.pcm_s16le
+        params["sample_rate"] = sample_rate
+    client.connect(RealTimeParameters(**params))
 
     try:
-        if args.wav:
-            client.stream(wav_chunks(args.wav))
+        if args.url:
+            client.stream(stop_after(url_chunks(args.url), args.seconds))
+        elif args.wav:
+            client.stream(stop_after(wav_chunks(args.wav), args.seconds))
         else:
             stream = sd.RawInputStream(
                 samplerate=sample_rate,
@@ -205,7 +263,7 @@ def main() -> None:
                 callback=audio_callback,
             )
             with stream:
-                client.stream(audio_chunks())
+                client.stream(stop_after(audio_chunks(), args.seconds))
     finally:
         client.disconnect(terminate=True)
         if transcript_file:
