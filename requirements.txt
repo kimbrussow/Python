@@ -1,2 +1,4 @@
 assemblyai>=1.0.0
 sounddevice>=0.4.6
+# Optional, Raspberry Pi only — needed for --led-pin (preinstalled on Raspberry Pi OS):
+# gpiozero>=2.0

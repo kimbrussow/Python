@@ -49,6 +49,47 @@ Useful flags:
 | `--save transcript.txt` | append timestamped final turns to a file |
 | `--speech-model universal-streaming-multilingual --language-code de` | non-English |
 | `--wav sample.wav` | smoke-test the API/network with a 16-bit mono WAV, no mic needed |
+| `--vad` | only hold the billed session open while someone is talking (see below) |
+| `--wake-word "hey pi"` | stay muted until the phrase is heard; `--sleep-word goodbye` mutes again |
+| `--webhook http://host/hook` | POST each final turn as `{"text", "timestamp"}` JSON |
+| `--led-pin 17` | GPIO status LED: solid while streaming, short blink while idle |
+
+## Voice gating (`--vad`)
+
+AssemblyAI bills the seconds the WebSocket is open, not the seconds of speech, so an
+always-on Pi burns money on silence. With `--vad`, `audio_gate.py` measures the RMS level of
+each 50 ms block locally and only connects once the room gets loud enough, keeping a
+400 ms pre-roll buffer so the first word is not clipped, and terminating the session
+after `--vad-hangover` seconds (default 2) of silence. A 24 s recording with two short
+utterances and silence between billed 16 s of session time instead of 24 s.
+
+Pick a threshold for your room:
+
+```bash
+./.venv/bin/python transcribe_mic.py --device USB --vad --meter   # prints rms once a second
+./.venv/bin/python transcribe_mic.py --device USB --vad --vad-threshold 500
+```
+
+Speech is only recognized while the gate is open, so set the threshold above idle room
+noise but below your speaking level — `--meter` shows both.
+
+## Wake word
+
+```bash
+./.venv/bin/python transcribe_mic.py --device USB --vad --wake-word "hey pi" --sleep-word "goodbye" \
+  --save transcript.txt --webhook http://192.168.1.10:8000/turns
+```
+
+The wake word is matched on AssemblyAI's finalized text (there is no offline keyword
+spotter), so audio still leaves the Pi while gated — the wake word controls what gets
+printed, saved, and POSTed, and the text before it is dropped.
+
+## Tests
+
+```bash
+./.venv/bin/pip install pytest
+./.venv/bin/python -m pytest tests
+```
 
 ## Pi-specific notes
 
@@ -72,7 +113,7 @@ Useful flags:
   User=pi
   WorkingDirectory=/home/pi/pi5-assemblyai-stt
   Environment=ASSEMBLYAI_API_KEY=<your-key>
-  ExecStart=/home/pi/pi5-assemblyai-stt/.venv/bin/python transcribe_mic.py --device USB --save /home/pi/transcript.txt
+  ExecStart=/home/pi/pi5-assemblyai-stt/.venv/bin/python transcribe_mic.py --device USB --vad --save /home/pi/transcript.txt
   Restart=always
 
   [Install]
